@@ -10,8 +10,31 @@ from datetime import date
 from typing import Any
 
 import frontmatter
+import yaml
 
 from src.vaults import Vault
+
+
+def _sanitize_frontmatter_value(v: Any) -> Any:
+    """Strip wikilinks [[...]] from scalar values — they break YAML parsers."""
+    if isinstance(v, str):
+        return re.sub(r"\[\[([^\]]+)\]\]", r"\1", v)
+    if isinstance(v, list):
+        return [_sanitize_frontmatter_value(i) for i in v]
+    return v
+
+
+def _validate_frontmatter(text: str) -> None:
+    """Raise ValueError if the YAML frontmatter block is invalid."""
+    if not text.startswith("---"):
+        return
+    end = text.find("---", 3)
+    if end == -1:
+        return
+    try:
+        yaml.safe_load(text[3:end])
+    except yaml.YAMLError as e:
+        raise ValueError(f"Generated frontmatter is invalid YAML: {e}") from e
 
 
 def _slugify(text: str) -> str:
@@ -63,18 +86,20 @@ def write_inbox(
     inbox_dir.mkdir(parents=True, exist_ok=True)
 
     metadata: dict[str, Any] = {
-        "title": title or slug,
+        "title": _sanitize_frontmatter_value(title or slug),
         "date": today,
         "domain": domain,
-        "tags": tags,
+        "tags": [_sanitize_frontmatter_value(t) for t in tags],
         "status": "inbox",
     }
     if source_url:
         metadata["source_url"] = source_url
 
     post = frontmatter.Post(content, **metadata)
+    dumped = frontmatter.dumps(post)
+    _validate_frontmatter(dumped)  # raises ValueError before touching disk
     path = inbox_dir / filename
-    path.write_text(frontmatter.dumps(post), encoding="utf-8")
+    path.write_text(dumped, encoding="utf-8")
     return f"inbox/{filename}"
 
 
