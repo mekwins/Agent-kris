@@ -6,11 +6,16 @@ import anyio
 import argparse
 import json
 import os
+from datetime import datetime
 from typing import Literal
 
+import httpx
 import uvicorn
 from mcp.server.fastmcp import FastMCP
-from starlette.responses import Response
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+from starlette.applications import Starlette
 
 from src.tools import (
     brain_search, brain_recall, brain_write, brain_context,
@@ -160,10 +165,61 @@ async def brain_compile_tool(
     return result
 
 
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "8455241539")
+HEALTH_INGEST_KEY = os.getenv("HEALTH_INGEST_KEY", "")
+
+
+async def health_ingest(request: Request) -> JSONResponse:
+    """Receive Apple Health data from iOS Shortcut and forward to Telegram + brain-mcp."""
+    if HEALTH_INGEST_KEY:
+        key = request.headers.get("x-ingest-key", "") or request.query_params.get("key", "")
+        if key != HEALTH_INGEST_KEY:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+    try:
+        data = await request.json()
+    except Exception:
+        form = await request.form()
+        data = dict(form)
+
+    steps = data.get("steps", "?")
+    exercise = data.get("exercise", "?")
+    date = data.get("date", datetime.now().strftime("%Y-%m-%d"))
+
+    if TELEGRAM_BOT_TOKEN:
+        text = f"\U0001f4ca Health \u2014 {date}\nKroki: {steps}\nMinuty \u0107wicze\u0144: {exercise} min"
+        async with httpx.AsyncClient() as client:
+            await client.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+                json={"chat_id": TELEGRAM_CHAT_ID, "text": text},
+                timeout=10,
+            )
+
+    await brain_write.run(
+        content=f"Date: {date}\nSteps: {steps}\nExercise Minutes: {exercise}",
+        tags=["health", "daily", "private"],
+        domain="health",
+        title=f"Apple Health \u2014 {date}",
+        wiki="personal",
+    )
+
+    return JSONResponse({"ok": True, "date": date, "steps": steps, "exercise": exercise})
+
+
 async def _run_sse() -> None:
-    app = mcp.sse_app()
+    from starlette.applications import Starlette
+    from starlette.routing import Mount, Route
+
+    mcp_app = mcp.sse_app()
     if MCP_API_KEY:
-        app = APIKeyMiddleware(app, api_key=MCP_API_KEY)
+        mcp_app = APIKeyMiddleware(mcp_app, api_key=MCP_API_KEY)
+
+    routes = [
+        Route("/health-ingest", health_ingest, methods=["POST", "GET"]),
+        Mount("/", app=mcp_app),
+    ]
+    app = Starlette(routes=routes)
     config = uvicorn.Config(app, host=HOST, port=PORT, log_level="info")
     server = uvicorn.Server(config)
     await server.serve()
