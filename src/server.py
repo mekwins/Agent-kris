@@ -1,7 +1,8 @@
-"""Brain MCP server — SSE transport with optional API key auth."""
+"""Brain MCP server — Streamable HTTP transport with optional API key auth."""
 
 from __future__ import annotations
 
+import contextlib
 import anyio
 import argparse
 import json
@@ -165,6 +166,7 @@ async def brain_compile_tool(
     return result
 
 
+<<<<<<< HEAD
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "8455241539")
 HEALTH_INGEST_KEY = os.getenv("HEALTH_INGEST_KEY", "")
@@ -220,24 +222,41 @@ async def _run_sse() -> None:
         Mount("/", app=mcp_app),
     ]
     app = Starlette(routes=routes)
+=======
+async def _run_http() -> None:
+    # streamable_http_app requires its session manager's lifespan to run,
+    # otherwise POSTs raise "Task group is not initialized". We wrap the
+    # Starlette app with a lifespan that enters mcp.session_manager.run().
+    inner = mcp.streamable_http_app()
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app):
+        async with mcp.session_manager.run():
+            yield
+
+    inner.router.lifespan_context = lifespan
+    # Also serve the legacy SSE transport (/sse + /messages/) on the same port
+    # so existing clients configured with .../sse keep working.
+    inner.router.routes.extend(mcp.sse_app().routes)
+    app = APIKeyMiddleware(inner, api_key=MCP_API_KEY) if MCP_API_KEY else inner
+>>>>>>> dbd0f72d378b516720d9de25ab68e8662d812564
     config = uvicorn.Config(app, host=HOST, port=PORT, log_level="info")
-    server = uvicorn.Server(config)
-    await server.serve()
+    await uvicorn.Server(config).serve()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Brain MCP server")
     parser.add_argument(
         "--transport",
-        choices=["stdio", "sse"],
-        default="sse",
-        help="Transport mode (default: sse)",
+        choices=["stdio", "http", "sse"],
+        default="http",
+        help="Transport mode (default: http = Streamable HTTP on /mcp, plus legacy SSE on /sse; 'sse' is an alias)",
     )
     args = parser.parse_args()
 
-    if args.transport == "sse":
-        print(f"Brain MCP server (SSE) starting on http://{HOST}:{PORT}/sse", flush=True)
-        anyio.run(_run_sse)
+    if args.transport in ("http", "sse"):
+        print(f"Brain MCP server starting on http://{HOST}:{PORT}/mcp (Streamable HTTP) and /sse (legacy SSE)", flush=True)
+        anyio.run(_run_http)
     else:
         mcp.run(transport="stdio")
 
